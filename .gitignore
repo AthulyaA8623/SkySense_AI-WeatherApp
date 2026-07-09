@@ -1,0 +1,42 @@
+# General
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+
+# IDEs and Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Node.js (skysense_api)
+node_modules/
+npm-debug.log
+yarn-error.log
+yarn-debug.log
+.pnpm-debug.log
+
+# Flutter/Dart (skysense_ai)
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+*.jks
+*.keystore
+
+# iOS/Android specific generated folders (usually inside skysense_ai)
+skysense_ai/android/app/src/main/res/values/strings.xml
+skysense_ai/android/app/google-services.json
+skysense_ai/ios/Runner/GoogleService-Info.plist
+
+# Web (if flutter web is built)
+skysense_ai/build/web/
+
+# Vector DB or local Postgres DB files (if any are stored locally in files)
+data/
+db/
+*.sqlite
+*.db
