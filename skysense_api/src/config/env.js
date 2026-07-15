@@ -2,7 +2,7 @@ require('dotenv').config();
 
 const env = {
   port: process.env.PORT || 3000,
-  geminiApiKey: process.env.GEMINI_API_KEY,
+  groqApiKey: process.env.GROQ_API_KEY,
   weatherApiKey: process.env.WEATHER_API_KEY,
 
   // PostgreSQL / pgvector
@@ -15,8 +15,8 @@ const env = {
 };
 
 // Validate critical env variables
-if (!env.geminiApiKey) {
-  console.warn('WARNING: GEMINI_API_KEY is not defined in the environment variables.');
+if (!env.groqApiKey) {
+  console.warn('WARNING: GROQ_API_KEY is not defined in the environment variables.');
 }
 
 if (!env.dbPassword && !env.databaseUrl) {

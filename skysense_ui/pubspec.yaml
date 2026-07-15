@@ -1,0 +1,52 @@
+name: skysense_ai
+description: "A new Flutter project."
+publish_to: 'none' # Prevents accidental publishing to pub.dev
+
+version: 1.0.0+1 # App version and build number
+
+environment:
+  sdk: ^3.12.2 # Dart SDK version constraint
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8 # iOS style icons
+  dio: ^5.10.0 # HTTP networking client
+  flutter_riverpod: ^3.3.2 # State management
+  geolocator: ^14.0.3 # Location services
+  permission_handler: ^12.0.3 # Requesting device permissions
+  google_fonts: ^8.1.0 # Custom typography
+  flutter_svg: ^2.3.0 # Rendering SVG assets
+  flutter_animate: ^4.5.2 # Easy animations
+  lottie: ^3.4.0 # Complex After Effects animations
+  intl: ^0.20.3 # Date/time formatting and localization
+  glass_kit: ^4.0.2 # Glassmorphism UI effects
+  shared_preferences: ^2.5.5
+  flutter_dotenv: ^6.0.1
+  geocoding: ^5.0.0
+  flutter_markdown: ^0.7.6
+  record: ^7.1.1
+  path_provider: ^2.1.6
+  http: ^1.6.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0 # Recommended linting rules
+  flutter_launcher_icons: ^0.14.4
+
+flutter:
+  uses-material-design: true # Enables Material Icons
+
+  assets:
+    - .env
+    - assets/
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: "assets/logo.png"
+  # fonts:
+  #   - family: Schyler
+  #     fonts:
+  #       - asset: fonts/Schyler-Regular.ttf
