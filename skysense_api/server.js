@@ -1,4 +1,5 @@
 require('dotenv').config();
+const http = require('http');
 const express = require('express');
 const cors = require('cors');
 const morgan = require('morgan');
@@ -7,6 +8,7 @@ const config = require('./src/config/env');
 const logger = require('./src/utils/logger');
 const routes = require('./src/routes');
 const errorHandler = require('./src/middlewares/error.middleware');
+const { attachWsProxy } = require('./src/ws');
 
 const app = express();
 
@@ -23,8 +25,14 @@ app.use(errorHandler);
 
 // Start Server
 const PORT = config.port || 3000;
-const server = app.listen(PORT, () => {
+const server = http.createServer(app);
+
+// Attach WebSocket proxy for streaming transcription (shares port 3000)
+attachWsProxy(server);
+
+server.listen(PORT, () => {
   logger.info(`SkySense API Backend running on http://localhost:${PORT}`);
+  logger.info(`WS Transcription proxy active on ws://localhost:${PORT}/ws/transcribe`);
 });
 
 // Handle port already in use error gracefully

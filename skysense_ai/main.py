@@ -1,5 +1,5 @@
 # pyrefly: ignore [missing-import]
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, WebSocket
 # pyrefly: ignore [missing-import]
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
@@ -11,6 +11,7 @@ from utils.exceptions import AIProcessingError, ai_processing_exception_handler
 from services.gemini_service import gemini_service
 from orchestration.orchestrator import orchestrator
 from memory.session_manager import session_manager
+from ws.ws_transcribe_handler import ws_transcribe
 
 # Configure logging
 logging.basicConfig(level=logging.INFO if not settings.debug else logging.DEBUG)
@@ -94,7 +95,17 @@ async def chat(request: ChatRequest):
         logger.error(f"Error in chat endpoint: {e}")
         raise AIProcessingError(str(e))
 
-# ── Voice Transcribe ─────────────────────────────────────────────────────────
+# ── Voice Transcribe (WebSocket – Streaming) ────────────────────────────────
+@app.websocket("/ws/transcribe")
+async def ws_transcribe_route(websocket: WebSocket):
+    """
+    WebSocket endpoint for real-time streaming voice transcription.
+    Audio frames (PCM) flow in; partial transcription tokens flow back.
+    """
+    await ws_transcribe(websocket)
+
+
+# ── Voice Transcribe (HTTP – Batch, kept for backward compat) ────────────────
 @app.post("/ai/transcribe", tags=["AI"])
 async def transcribe_voice(file: UploadFile = File(...)):
     """

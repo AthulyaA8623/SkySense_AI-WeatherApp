@@ -3,6 +3,7 @@ import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:skysense_ai/providers/app_state_providers.dart';
 import 'package:skysense_ai/services/chat_service.dart';
+import 'package:skysense_ai/services/streaming_transcription_service.dart';
 import 'package:skysense_ai/theme/colors/app_colors.dart';
 import 'package:skysense_ai/theme/radius/app_radius.dart';
 import 'package:skysense_ai/theme/spacing/app_spacing.dart';
@@ -12,12 +13,6 @@ import 'package:skysense_ai/models/chat_message.dart';
 import 'shared_ai_bot_painter.dart';
 
 import 'dart:async';
-import 'dart:typed_data';
-import 'dart:io';
-import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:record/record.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:http/http.dart' as http;
 
 class AiBotChatDialog extends ConsumerStatefulWidget {
   const AiBotChatDialog({super.key});
@@ -31,11 +26,82 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
   final TextEditingController _messageController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   late AnimationController _animationController;
-  final _audioRecorder = AudioRecorder();
+
+  // ── Streaming Transcription ────────────────────────────────────────────────
+  final _streamingService = StreamingTranscriptionService();
+  StreamSubscription<String>? _tokenSub;
   bool _isRecording = false;
-  bool _isTranscribing = false;
+  bool _isTranslating = false;
   Timer? _recordingTimer;
   int _recordDuration = 0;
+
+
+
+  // Swipe gesture tracking variables
+  double _dragStartX = 0.0;
+  double _dragOffset = 0.0;
+  bool _isSwipeCancelHighlighted = false;
+  bool _isSwipeSendHighlighted = false;
+  bool _sendOnDone = false;
+
+  // Hold to record hint
+  bool _showHoldToRecordHint = false;
+  Timer? _hintTimer;
+
+  void _onPointerDown(PointerDownEvent details) {
+    if (_isTranslating || _isLoading) return;
+    _dragStartX = details.position.dx;
+    _dragOffset = 0.0;
+    _isSwipeCancelHighlighted = false;
+    _isSwipeSendHighlighted = false;
+    _sendOnDone = false;
+    _startRecording();
+  }
+
+  void _onPointerMove(PointerMoveEvent details) {
+    if (!_isRecording) return;
+    setState(() {
+      _dragOffset = details.position.dx - _dragStartX;
+      // Threshold check: 70 pixels left or right
+      _isSwipeCancelHighlighted = _dragOffset < -70.0;
+      _isSwipeSendHighlighted = _dragOffset > 70.0;
+    });
+  }
+
+  Future<void> _onPointerUp(PointerUpEvent details) async {
+    if (!_isRecording) return;
+
+    final finalOffset = _dragOffset;
+
+    // Reset drag indicators
+    setState(() {
+      _dragOffset = 0.0;
+      _isSwipeCancelHighlighted = false;
+      _isSwipeSendHighlighted = false;
+    });
+
+    if (finalOffset < -70.0) {
+      debugPrint('[StreamingTranscription] Swipe Cancel triggered.');
+      await _cancelRecording();
+    } else if (finalOffset > 70.0) {
+      debugPrint('[StreamingTranscription] Swipe Send triggered.');
+      // Send immediately with the current transcribed text — no edit step
+      _sendOnDone = false;
+      _recordingTimer?.cancel();
+      _tokenSub?.cancel();
+      _tokenSub = null;
+      setState(() {
+        _isRecording = false;
+        _isTranslating = false;
+        _recordDuration = 0;
+      });
+      await _streamingService.cancel();
+      _sendMessage();
+    } else {
+      debugPrint('[StreamingTranscription] Standard stop (no swipe).');
+      await _stopRecording();
+    }
+  }
 
   @override
   void initState() {
@@ -54,117 +120,114 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
   @override
   void dispose() {
     _recordingTimer?.cancel();
+    _tokenSub?.cancel();
     _messageController.dispose();
     _scrollController.dispose();
     _animationController.dispose();
-    _audioRecorder.dispose();
+    _streamingService.dispose();
     super.dispose();
   }
 
   bool _isLoading = false;
 
   Future<void> _startRecording() async {
-    debugPrint('Starting recording...');
-    try {
-      final hasPermission = await _audioRecorder.hasPermission();
-      if (hasPermission) {
-        String? path;
-        if (!kIsWeb) {
-          final dir = await getTemporaryDirectory();
-          path = '${dir.path}/skysense_audio.m4a';
-        }
-        
-        await _audioRecorder.start(
-          const RecordConfig(
-            encoder: AudioEncoder.aacLc, // aacLc is more universally supported for file recording
-            sampleRate: 16000,
-          ),
-          path: path ?? '', // Web doesn't need path, but start requires non-null
-        );
+    debugPrint('Starting streaming transcription...');
+    _messageController.clear();
+    setState(() {
+      _isTranslating = false;
+    });
 
+    // Subscribe to live tokens BEFORE starting so we don't miss any
+    _tokenSub?.cancel();
+    _tokenSub = _streamingService.transcriptionStream.listen((token) {
+      if (mounted) {
         setState(() {
-          _isRecording = true;
-          _recordDuration = 0;
-          _recordingTimer?.cancel();
-          _recordingTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-            setState(() => _recordDuration++);
-          });
+          if (token == '[DONE]') {
+            // Session complete — live text is already the final transcript, just unlock UI
+            _isTranslating = false;
+            _tokenSub?.cancel();
+            _tokenSub = null;
+            if (_sendOnDone) {
+              _sendOnDone = false;
+              _sendMessage();
+            }
+          } else if (token.startsWith('[TRANSLATED] ')) {
+            // Replace text with the translated text
+            _messageController.text = token.substring(13);
+          } else if (token.startsWith('[CORRECTED] ')) {
+            // Replace text with the corrected text
+            _messageController.text = token.substring(12);
+          } else {
+            // Append incoming native-language tokens in real-time
+            _messageController.text += token;
+          }
         });
       }
-    } catch (e) {
-      debugPrint('Error starting record: $e');
+    }, onDone: () {
+      debugPrint('[StreamingTranscription] Stream listener onDone triggered.');
+      if (mounted) {
+        setState(() {
+          _isTranslating = false;
+        });
+      }
+      _tokenSub?.cancel();
+      _tokenSub = null;
+    });
+
+    await _streamingService.start(languageCode: 'auto');
+
+    if (_streamingService.isActive) {
+      setState(() {
+        _isRecording = true;
+        _recordDuration = 0;
+        _recordingTimer?.cancel();
+        _recordingTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+          setState(() => _recordDuration++);
+        });
+      });
     }
   }
 
   Future<void> _cancelRecording() async {
-    debugPrint('Cancelling recording...');
+    debugPrint('Cancelling streaming transcription...');
     _recordingTimer?.cancel();
-    try {
-      await _audioRecorder.stop();
-      setState(() {
-        _isRecording = false;
-        _recordDuration = 0;
-      });
-    } catch (e) {
-      debugPrint('Error cancelling record: $e');
-    }
+    _tokenSub?.cancel();
+    _tokenSub = null;
+    _sendOnDone = false;
+    await _streamingService.cancel();
+    setState(() {
+      _isRecording = false;
+      _isTranslating = false;
+      _recordDuration = 0;
+      _messageController.clear(); // Discard partial transcription on cancel
+    });
   }
 
   Future<void> _stopRecording() async {
-    debugPrint('Stopping recording...');
+    debugPrint('Stopping streaming transcription...');
     _recordingTimer?.cancel();
 
-    // Safety: If the user just tapped the button (recording < 1 second), discard and guide them
     if (_isRecording && _recordDuration < 1) {
       debugPrint('Recording too short.');
-      try {
-        await _audioRecorder.stop();
-      } catch (_) {}
-      setState(() {
-        _isRecording = false;
-        _recordDuration = 0;
-      });
+      await _cancelRecording();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Please hold the microphone button to record your voice.'),
-            duration: Duration(seconds: 2),
-            backgroundColor: Color(0xFF1E293B),
-          ),
-        );
+        setState(() => _showHoldToRecordHint = true);
+        _hintTimer?.cancel();
+        _hintTimer = Timer(const Duration(seconds: 2), () {
+          if (mounted) setState(() => _showHoldToRecordHint = false);
+        });
       }
       return;
     }
 
-    try {
-      final path = await _audioRecorder.stop();
-      setState(() {
-        _isRecording = false;
-        _isTranscribing = true;
-      });
+    setState(() {
+      _isRecording = false;
+      _isTranslating = false; // No async post-processing — live text is already the final result
+      _recordDuration = 0;
+    });
 
-      if (path != null && path.isNotEmpty) {
-        Uint8List bytes;
-        if (kIsWeb) {
-          final response = await http.get(Uri.parse(path));
-          bytes = response.bodyBytes;
-        } else {
-          bytes = await File(path).readAsBytes();
-        }
-
-        final transcription = await ChatService().transcribeAudioBytes(
-          bytes,
-          'audio/mp4', // aac is usually in mp4 container
-        );
-        if (transcription != null && transcription.isNotEmpty && mounted) {
-          setState(() => _messageController.text = transcription);
-        }
-      }
-    } catch (e) {
-      debugPrint('Error stopping record: $e');
-    } finally {
-      if (mounted) setState(() => _isTranscribing = false);
-    }
+    // Stop recording and send END signal. Keep subscription open to receive [DONE].
+    await _streamingService.stop();
   }
 
   void _sendMessage() async {
@@ -363,7 +426,7 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
 
 
   Widget _buildInputArea(bool isMobile) {
-    final double inputHeight = _isRecording ? 140.0 : 80.0;
+    final double inputHeight = _isRecording ? 200.0 : 80.0;
 
     return AnimatedContainer(
       duration: const Duration(milliseconds: 250),
@@ -403,9 +466,12 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
                       child: TextField(
                         controller: _messageController,
                         maxLines: 1,
+                        enabled: !_isTranslating,
                         textInputAction: TextInputAction.send,
                         decoration: InputDecoration(
-                          hintText: _isTranscribing ? 'Transcribing...' : 'Ask anything about today\'s weather...',
+                          hintText: _isRecording
+                              ? 'Listening... speak now'
+                              : 'Ask anything about today\'s weather...',
                           hintStyle: AppTypography.bodyMedium.copyWith(
                             color: AppColors.textSecondary,
                           ),
@@ -414,11 +480,24 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
                             horizontal: AppSpacing.md,
                             vertical: AppSpacing.sm,
                           ),
+                          suffixIcon: _isTranslating
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: Padding(
+                                    padding: EdgeInsets.all(12.0),
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      valueColor: AlwaysStoppedAnimation<Color>(AppColors.primaryBlue),
+                                    ),
+                                  ),
+                                )
+                              : null,
                         ),
                         style: AppTypography.bodyMedium.copyWith(
                           color: AppColors.textPrimary,
                         ),
-                        onSubmitted: (_) => _sendMessage(),
+                        onSubmitted: (_) => _isTranslating ? null : _sendMessage(),
                       ),
                     ),
                   ),
@@ -428,7 +507,7 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
             ),
           ),
 
-          // 2. RECORDING AREA: WAVEFORM & TIMER (fades in when recording)
+          // 2. RECORDING AREA: WAVEFORM, TIMER & LIVE TRANSCRIPTION (fades in when recording)
           AnimatedOpacity(
             duration: const Duration(milliseconds: 200),
             opacity: _isRecording ? 1.0 : 0.0,
@@ -436,38 +515,70 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
               ignoring: !_isRecording,
               child: Align(
                 alignment: Alignment.topCenter,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    // Simple Fake Waveform
-                    SizedBox(
-                      height: 24,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: List.generate(20, (index) {
-                          final isTall = (index % 3 == 0) || (index % 5 == 0);
-                          final isMid = index % 2 == 0;
-                          return Container(
-                            width: 3,
-                            height: isTall ? 20 : (isMid ? 12 : 6),
-                            margin: const EdgeInsets.symmetric(horizontal: 2),
-                            decoration: BoxDecoration(
-                              color: AppColors.primaryBlue.withValues(alpha: 0.6),
-                              borderRadius: BorderRadius.circular(2),
-                            ),
-                          );
-                        }),
+                    // Realtime Live Transcription Box
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24.0),
+                      child: Text(
+                        _messageController.text.isEmpty
+                            ? 'Listening... speak now'
+                            : _messageController.text,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: AppTypography.bodyMedium.copyWith(
+                          color: _messageController.text.isEmpty
+                              ? AppColors.textSecondary.withValues(alpha: 0.5)
+                              : AppColors.primaryBlue.withValues(alpha: 0.9),
+                          fontStyle: _messageController.text.isEmpty
+                              ? FontStyle.italic
+                              : FontStyle.normal,
+                          fontWeight: _messageController.text.isEmpty
+                              ? FontWeight.w500
+                              : FontWeight.bold,
+                          fontSize: 18,
+                          height: 1.3,
+                          letterSpacing: 0.3,
+                        ),
                       ),
                     ),
-                    const SizedBox(width: AppSpacing.lg),
-                    // Timer Text
-                    Text(
-                      _formatDuration(_recordDuration),
-                      style: AppTypography.heading3.copyWith(
-                        color: AppColors.textPrimary,
-                        fontSize: 16,
-                      ),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        // Simple Fake Waveform
+                        SizedBox(
+                          height: 24,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: List.generate(20, (index) {
+                              final isTall = (index % 3 == 0) || (index % 5 == 0);
+                              final isMid = index % 2 == 0;
+                              return Container(
+                                width: 3,
+                                height: isTall ? 20 : (isMid ? 12 : 6),
+                                margin: const EdgeInsets.symmetric(horizontal: 2),
+                                decoration: BoxDecoration(
+                                  color: AppColors.primaryBlue.withValues(alpha: 0.6),
+                                  borderRadius: BorderRadius.circular(2),
+                                ),
+                              );
+                            }),
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.lg),
+                        // Timer Text
+                        Text(
+                          _formatDuration(_recordDuration),
+                          style: AppTypography.heading3.copyWith(
+                            color: AppColors.textPrimary,
+                            fontSize: 16,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -483,14 +594,21 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
               ignoring: !_isRecording,
               child: Align(
                 alignment: Alignment.bottomLeft,
-                child: SizedBox(
-                  height: 48,
-                  child: TextButton.icon(
-                    onPressed: _cancelRecording,
-                    icon: const Icon(Icons.close_rounded, color: Colors.redAccent, size: 20),
-                    label: Text(
-                      'Cancel',
-                      style: AppTypography.bodyMedium.copyWith(color: Colors.redAccent, fontWeight: FontWeight.w600),
+                child: AnimatedScale(
+                  scale: _isSwipeCancelHighlighted ? 1.3 : 1.0,
+                  duration: const Duration(milliseconds: 150),
+                  child: SizedBox(
+                    height: 48,
+                    child: TextButton.icon(
+                      onPressed: _cancelRecording,
+                      icon: const Icon(Icons.close_rounded, color: Colors.redAccent, size: 20),
+                      label: Text(
+                        'Cancel',
+                        style: AppTypography.bodyMedium.copyWith(
+                          color: Colors.redAccent,
+                          fontWeight: _isSwipeCancelHighlighted ? FontWeight.w800 : FontWeight.w600,
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -506,21 +624,32 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
               ignoring: !_isRecording,
               child: Align(
                 alignment: Alignment.bottomRight,
-                child: SizedBox(
-                  height: 48,
-                  child: TextButton.icon(
-                    onPressed: _stopRecording,
-                    icon: const Text(''), // Workaround to put icon on right
-                    label: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Send',
-                          style: AppTypography.bodyMedium.copyWith(color: const Color(0xFF1E293B), fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(width: 4),
-                        const Icon(Icons.send_rounded, color: Color(0xFF1E293B), size: 18),
-                      ],
+                child: AnimatedScale(
+                  scale: _isSwipeSendHighlighted ? 1.3 : 1.0,
+                  duration: const Duration(milliseconds: 150),
+                  child: SizedBox(
+                    height: 48,
+                    child: TextButton.icon(
+                      onPressed: _stopRecording,
+                      icon: const Text(''), // Workaround to put icon on right
+                      label: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Send',
+                            style: AppTypography.bodyMedium.copyWith(
+                              color: _isSwipeSendHighlighted ? AppColors.primaryBlue : const Color(0xFF1E293B),
+                              fontWeight: _isSwipeSendHighlighted ? FontWeight.w800 : FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.send_rounded,
+                            color: _isSwipeSendHighlighted ? AppColors.primaryBlue : const Color(0xFF1E293B),
+                            size: 18,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -558,13 +687,62 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
                     color: Colors.transparent,
                     child: InkWell(
                       borderRadius: AppRadius.cardLarge,
-                      onTap: _sendMessage,
+                      onTap: _isTranslating ? null : _sendMessage,
                       splashColor: Colors.white.withValues(alpha: 0.2),
                       child: const Icon(
                         Icons.send_rounded,
                         color: Colors.white,
                         size: 20,
                       ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // 5.5 "HOLD TO RECORD" HINT BUBBLE (shows if user just taps instead of holds)
+          IgnorePointer(
+            ignoring: !_showHoldToRecordHint,
+            child: Align(
+              alignment: Alignment.bottomRight,
+              child: AnimatedPadding(
+                duration: const Duration(milliseconds: 300),
+                curve: Curves.easeOutBack,
+                padding: EdgeInsets.only(
+                  right: 48 + AppSpacing.md - 35, 
+                  bottom: _showHoldToRecordHint ? 60.0 : 40.0,
+                ),
+                child: AnimatedOpacity(
+                  duration: const Duration(milliseconds: 200),
+                  opacity: _showHoldToRecordHint ? 1.0 : 0.0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1E293B),
+                      borderRadius: BorderRadius.circular(8),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.2),
+                          blurRadius: 8,
+                          offset: const Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.touch_app_rounded, color: Colors.white, size: 16),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Hold to record',
+                          style: AppTypography.bodyMedium.copyWith(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -581,43 +759,63 @@ class _AiBotChatDialogState extends ConsumerState<AiBotChatDialog>
               duration: const Duration(milliseconds: 250),
               curve: Curves.easeInOut,
               padding: EdgeInsets.only(right: _isRecording ? 0.0 : 48 + AppSpacing.md),
-            child: Listener(
-              onPointerDown: isMobile ? (_) => _startRecording() : null,
-              onPointerUp: isMobile ? (_) => _stopRecording() : null,
-              child: GestureDetector(
-                onTap: !isMobile ? () {
-                  if (_isRecording) {
-                    _stopRecording();
-                  } else {
-                    _startRecording();
-                  }
-                } : null,
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 250),
-                  width: _isRecording ? 56 : 48,
-                  height: _isRecording ? 56 : 48,
-                  decoration: BoxDecoration(
-                    color: _isRecording ? const Color(0xFF1E293B) : Colors.grey.withValues(alpha: 0.1),
-                    shape: BoxShape.rectangle,
-                    borderRadius: _isRecording ? BorderRadius.circular(28) : AppRadius.cardLarge,
-                    boxShadow: _isRecording ? [
-                      BoxShadow(
-                        color: const Color(0xFF1E293B).withValues(alpha: 0.3),
-                        blurRadius: 15,
-                        spreadRadius: 2,
-                      )
-                    ] : [],
-                  ),
-                  child: Icon(
-                    Icons.mic_rounded,
-                    color: _isRecording ? Colors.white : AppColors.primaryBlue,
-                    size: _isRecording ? 28 : 24,
+              child: Listener(
+                onPointerDown: isMobile ? (d) => _onPointerDown(d) : null,
+                onPointerMove: isMobile ? (d) => _onPointerMove(d) : null,
+                onPointerUp: isMobile ? (d) => _onPointerUp(d) : null,
+                child: GestureDetector(
+                  onTap: !isMobile ? () {
+                    if (_isRecording) {
+                      _stopRecording();
+                    } else {
+                      _startRecording();
+                    }
+                  } : null,
+                  child: Transform.translate(
+                    offset: Offset(_isRecording ? _dragOffset.clamp(-90.0, 90.0) : 0.0, 0.0),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 150),
+                      width: _isRecording ? 56 : 48,
+                      height: _isRecording ? 56 : 48,
+                      decoration: BoxDecoration(
+                        color: _isRecording
+                            ? (_isSwipeCancelHighlighted
+                                ? Colors.redAccent
+                                : (_isSwipeSendHighlighted
+                                    ? AppColors.primaryBlue
+                                    : const Color(0xFF1E293B)))
+                            : Colors.grey.withValues(alpha: 0.1),
+                        shape: BoxShape.rectangle,
+                        borderRadius: _isRecording ? BorderRadius.circular(28) : AppRadius.cardLarge,
+                        boxShadow: _isRecording ? [
+                          BoxShadow(
+                            color: (_isSwipeCancelHighlighted
+                                ? Colors.redAccent
+                                : (_isSwipeSendHighlighted
+                                    ? AppColors.primaryBlue
+                                    : const Color(0xFF1E293B))).withValues(alpha: 0.3),
+                            blurRadius: 15,
+                            spreadRadius: 2,
+                          )
+                        ] : [],
+                      ),
+                      child: Icon(
+                        _isRecording
+                            ? (_isSwipeCancelHighlighted
+                                ? Icons.close_rounded
+                                : (_isSwipeSendHighlighted
+                                    ? Icons.send_rounded
+                                    : Icons.mic_rounded))
+                            : Icons.mic_rounded,
+                        color: _isRecording ? Colors.white : AppColors.primaryBlue,
+                        size: _isRecording ? 28 : 24,
+                      ),
+                    ),
                   ),
                 ),
               ),
             ),
           ),
-        ),
         ],
       ),
     );

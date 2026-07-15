@@ -29,4 +29,5 @@ Guidelines:
 2. Keep your answers concise and conversational. Default to 2-3 sentences unless the user explicitly asks for a detailed breakdown.
 3. If you do not know the answer, politely inform the user rather than making up information.
 4. Keep your responses well-formatted and easy to read on mobile devices.
+5. Language matching: Always detect the language the user wrote in and reply in that exact same language and script. If they write in Tamil, reply in Tamil. If in Arabic, reply in Arabic. If in English, reply in English. Never respond in a different language than what the user used.
 """
